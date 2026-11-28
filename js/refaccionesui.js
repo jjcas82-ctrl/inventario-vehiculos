@@ -226,6 +226,10 @@ export function initRefacciones() {
       if (f) await importarRespaldo(f);
     });
   }
+  const btnSyncComp = document.getElementById("ref-sync-comparar");
+  if (btnSyncComp) btnSyncComp.addEventListener("click", compararConServidor);
+  const btnSyncSubir = document.getElementById("ref-sync-subir");
+  if (btnSyncSubir) btnSyncSubir.addEventListener("click", subirConteosAlServidor);
   const btnConnProbar = document.getElementById("ref-conn-probar");
   if (btnConnProbar) btnConnProbar.addEventListener("click", probarConexion);
 
@@ -2433,6 +2437,106 @@ function reasignarHistorial(id) {
 // Diagnóstico de conexión: dice claramente si está conectado al SERVIDOR o en
 // MODO LOCAL, y por qué. Ayuda a resolver el "cargué en una PC y no aparece en
 // otra" antes de empezar el inventario.
+// ---- Diagnóstico de sincronización entre equipos ----
+function setSyncRes(html, color) {
+  const el = document.getElementById("ref-sync-resultado");
+  if (el) { el.innerHTML = html; el.style.color = color || ""; }
+}
+const _vacio = (o) => !o || typeof o !== "object" || !Object.keys(o).length;
+const _norm = (o) => JSON.stringify(Object.keys(o || {}).sort().reduce((a, k) => (Number(o[k]) ? (a[k] = Number(o[k]), a) : a), {}));
+
+// Compara la sesión y los conteos de la agencia activa de ESTE equipo contra lo
+// que tiene el servidor, y explica la causa probable si no coinciden.
+async function compararConServidor() {
+  if (!agencyActual) { notify("Primero selecciona la agencia.", { type: "warn" }); return; }
+  if (!api.hasToken()) {
+    setSyncRes("⚠ Este equipo está en <b>modo local</b> (sin sesión del servidor): nada de lo que hace se sube ni se ve en otros equipos. Cierra sesión y entra con tu usuario del servidor.", "#b45309");
+    return;
+  }
+  setSyncRes("Comparando con el servidor…");
+  let srv, audit;
+  try {
+    [srv, audit] = await Promise.all([api.listParts(ag()), api.getPartsAudit(ag())]);
+  } catch (e) {
+    setSyncRes(`⚠ No se pudo consultar el servidor: ${escapeHtml(e.message || String(e))}`, "var(--danger)");
+    return;
+  }
+  const local = store.getPartsAudit(ag()) || {};
+  const selloL = local.rotativoSesion || "", selloS = (audit && audit.rotativoSesion) || "";
+  const phpNuevo = srv.length ? Object.prototype.hasOwnProperty.call(srv[0], "exhibObs") : null;
+  const mapS = new Map(srv.map(p => [p.numParte, p]));
+  const mias = partesActuales();
+  let faltan = 0, difConteo = 0, difExh = 0;
+  const ejemplos = [];
+  for (const p of mias) {
+    const sp = mapS.get(p.numParte);
+    if (!sp) { faltan++; if (ejemplos.length < 5) ejemplos.push(`${p.numParte}: no está en el servidor`); continue; }
+    const cL = p.conteo == null ? null : Number(p.conteo), cS = sp.conteo == null ? null : Number(sp.conteo);
+    if (cL !== cS) { difConteo++; if (ejemplos.length < 5) ejemplos.push(`${p.numParte}: conteo aquí ${cL ?? "—"} / servidor ${cS ?? "—"}`); }
+    if (_norm(p.exhibiciones) !== _norm(sp.exhibiciones)) { difExh++; if (ejemplos.length < 5) ejemplos.push(`${p.numParte}: exhibición aquí ${Number(p.exhibicion || 0)} / servidor ${Number(sp.exhibicion || 0)}`); }
+  }
+  const lineas = [];
+  lineas.push(`<b>${escapeHtml(ag())}</b> · este equipo: ${mias.length} partes del inventario actual · servidor: ${srv.length} partes en total.`);
+  if (selloL !== selloS) lineas.push(`⚠ La <b>muestra rotativa</b> de este equipo (${escapeHtml(selloL || "ninguna")}) no es la del servidor (${escapeHtml(selloS || "ninguna")}). Los equipos están viendo inventarios distintos.`);
+  if (phpNuevo === false) lineas.push("⚠ El servidor tiene la versión <b>anterior de parts.php</b>: las exhibiciones no se guardan arriba. Sube el parts.php nuevo al Synology.");
+  if (!faltan && !difConteo && !difExh && selloL === selloS) {
+    lineas.push("✓ Este equipo y el servidor coinciden.");
+    setSyncRes(lineas.join("<br>"), "var(--primary)");
+    return;
+  }
+  lineas.push(`Diferencias: ${faltan} parte(s) que no están arriba · ${difConteo} con conteo distinto · ${difExh} con exhibición distinta.`);
+  if (ejemplos.length) lineas.push("Ejemplos: " + ejemplos.map(escapeHtml).join(" · "));
+  lineas.push("Si <b>este</b> es el equipo con los datos correctos, toca «⬆ Subir los conteos de este equipo al servidor» y luego abre la app en los demás equipos.");
+  setSyncRes(lineas.join("<br>"), "#b45309");
+}
+
+// Sube al servidor TODO lo de este equipo para el inventario actual: partes,
+// conteos por ronda, exhibiciones por punto y la sesión. Usa las rutas de
+// FUSIÓN (no borra nada de otras partes). Se usa desde el equipo que tiene los
+// datos correctos para que todos los demás converjan.
+async function subirConteosAlServidor() {
+  if (!agencyActual) { notify("Primero selecciona la agencia.", { type: "warn" }); return; }
+  if (!puedeContar() && !puedeEditar()) { notify("Tu rol no permite subir conteos.", { type: "warn" }); return; }
+  if (!api.hasToken()) { setSyncRes("⚠ Este equipo está en modo local: entra con tu usuario del servidor para poder subir.", "#b45309"); return; }
+  const mias = partesActuales();
+  if (!mias.length) { notify("No hay partes del inventario actual en este equipo.", { type: "info" }); return; }
+  if (!confirm(`Se subirán al servidor los conteos y exhibiciones de ${mias.length} parte(s) de ${ag()} tal como están en ESTE equipo, y reemplazarán lo que tenga el servidor para esas partes.\n\n¿Este es el equipo con los datos correctos?`)) return;
+  const sello = selloActual();
+  let ok = 0, err = 0, ultimoError = "";
+  let srvMap = new Map();
+  try { srvMap = new Map((await api.listParts(ag())).map(p => [p.numParte, p])); } catch (e) {}
+  try {
+    // 1) La sesión primero (sello de la muestra, rondas) para que el servidor la tenga.
+    if (puedeEditar() || puedeContar()) await api.putPartsAudit(ag(), { ...(store.getPartsAudit(ag()) || {}), updatedAt: new Date().toISOString() });
+    // 2) Partes que no existen arriba (alta con sus datos).
+    const nuevas = mias.filter(p => !srvMap.has(p.numParte));
+    if (nuevas.length && puedeEditar()) await api.bulkParts(nuevas.map(p => ({ ...p, agency: ag() })));
+  } catch (e) { err++; ultimoError = e.message || String(e); }
+  for (let i = 0; i < mias.length; i++) {
+    const p = mias[i];
+    setSyncRes(`Subiendo ${i + 1} de ${mias.length}…`);
+    try {
+      const rondas = Object.keys(p.conteos || {}).map(Number).filter(Boolean).sort((a, b) => a - b);
+      for (const r of rondas) await api.setPartConteo(p.numParte, Number(p.conteos[String(r)]), ag(), r, sello);
+      if (!rondas.length && p.conteo != null) await api.setPartConteo(p.numParte, Number(p.conteo), ag(), 1, sello);
+      const loc = p.exhibiciones || {};
+      const srvE = (srvMap.get(p.numParte) || {}).exhibiciones || {};
+      for (const [punto, n] of Object.entries(loc)) {
+        if (Number(n) > 0) await api.setPartExhibicion(p.numParte, ag(), punto, Number(n), (p.exhibObs || {})[punto] || "", sello);
+      }
+      for (const punto of Object.keys(srvE)) {
+        if (!(Number(loc[punto]) > 0)) await api.setPartExhibicion(p.numParte, ag(), punto, 0, "", sello);
+      }
+      ok++;
+    } catch (e) { err++; ultimoError = `${p.numParte}: ${e.message || e}`; }
+  }
+  logAction("parts.sync.force", `Conteos subidos al servidor desde este equipo (${ag()}): ${ok} ok, ${err} con error`, auth.currentUser()?.name || "—");
+  setSyncRes(err
+    ? `⚠ Subidas ${ok} parte(s); ${err} con error. Último error: ${escapeHtml(ultimoError)}`
+    : `✓ Subidas ${ok} parte(s). Abre (o recarga) la app en los demás equipos y usa «Comparar» para verificar.`,
+    err ? "var(--danger)" : "var(--primary)");
+}
+
 async function probarConexion() {
   const estado = document.getElementById("ref-conn-estado");
   const detalle = document.getElementById("ref-conn-detalle");
