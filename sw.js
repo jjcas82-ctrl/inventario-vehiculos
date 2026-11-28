@@ -1,5 +1,5 @@
 // sw.js — Service worker: cache básico para funcionar sin conexión (app shell).
-const CACHE = "inv-vehiculos-v200";
+const CACHE = "inv-vehiculos-v201";
 const ASSETS = [
   "./",
   "./index.html",
