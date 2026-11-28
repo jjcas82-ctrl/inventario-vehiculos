@@ -2340,14 +2340,30 @@ function renderHistorialAuditorias() {
     const accion = esArchivo
       ? `<td><button class="btn btn-ghost ref-reasignar" data-id="${escapeHtml(h.id)}" style="padding:2px 8px;font-size:12px">Reasignar…</button></td>`
       : "";
+    const nombres = Array.isArray(h.participantes)
+      ? h.participantes.map(x => [x.nombre, x.cargo].filter(Boolean).join(" · ")).filter(Boolean)
+      : [];
+    // Cierres hechos antes de esta versión no tienen el reporte guardado: el más
+    // reciente de la agencia activa se puede completar con el resultado actual
+    // (mientras sus datos sigan en el equipo).
+    const sesion = store.getPartsAudit(ag()) || {};
+    const completable = !h.reporteHtml && !esArchivo && agSel === ag() && h.id === hist[0].id &&
+      !!sesion.finishedAt && partesActuales().length > 0;
+    const verRep = h.reporteHtml
+      ? `<button class="btn btn-ghost ref-hist-ver" data-id="${escapeHtml(h.id)}" style="padding:2px 8px;font-size:12px">📄 Ver / imprimir</button>`
+      : (completable
+        ? `<button class="btn btn-ghost ref-hist-guardar" data-id="${escapeHtml(h.id)}" style="padding:2px 8px;font-size:12px">💾 Guardar reporte</button>`
+        : `<span class="muted" style="font-size:12px">—</span>`);
     return `<tr>
       <td>${escapeHtml(fecha)}</td>
+      <td>${escapeHtml(h.tipo || "—")}</td>
       <td style="text-align:right">${h.totalPartes ?? "—"}</td>
       <td style="text-align:right">${money(h.valorInventario || 0)}</td>
       <td style="text-align:right;color:var(--danger)">${money(h.valorDiferencia || 0)}</td>
       <td style="text-align:right">${h.faltantes ?? 0}/${h.sobrantes ?? 0}</td>
-      <td style="text-align:right">${firmas}</td>
+      <td style="font-size:12px">${nombres.length ? nombres.map(escapeHtml).join("<br>") : firmas}</td>
       <td>${escapeHtml(h.by || "—")}</td>
+      <td>${verRep}</td>
       ${accion}
     </tr>`;
   }).join("");
@@ -2355,17 +2371,40 @@ function renderHistorialAuditorias() {
     <div class="table-wrap" style="max-height:320px;overflow:auto">
       <table class="table">
         <thead><tr>
-          <th>Fecha de cierre</th><th style="text-align:right">Partes</th>
+          <th>Fecha de cierre</th><th>Tipo</th><th style="text-align:right">Partes</th>
           <th style="text-align:right">Valor inventario</th>
           <th style="text-align:right">Diferencia $</th>
           <th style="text-align:right">Falt./Sobr.</th>
-          <th style="text-align:right">Firmantes</th><th>Responsable</th>
+          <th>Participantes</th><th>Responsable</th><th>Reporte final</th>
           ${esArchivo ? "<th></th>" : ""}
         </tr></thead>
         <tbody>${filas}</tbody>
       </table>
     </div>`;
 
+  cont.querySelectorAll(".ref-hist-ver").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const h = store.listPartsAuditHistory(agSel).find(x => x.id === btn.getAttribute("data-id"));
+      if (!h || !h.reporteHtml) return;
+      const win = window.open("", "_blank", "width=1000,height=1100");
+      if (!win) { notify("El navegador bloqueó la ventana. Permite ventanas emergentes.", { type: "warn" }); return; }
+      win.document.write(h.reporteHtml);
+      win.document.close();
+    });
+  });
+  cont.querySelectorAll(".ref-hist-guardar").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const parts = leerParticipantes();
+      if (!confirm(`¿Guardar en el histórico el resultado final actual de ${ag()}${parts.length ? ` con ${parts.length} participante(s)` : ""}?`)) return;
+      store.updatePartsAuditHistory(btn.getAttribute("data-id"), {
+        reporteHtml: htmlResultadoFinal(),
+        ...(parts.length ? { participantes: parts } : {}),
+      });
+      logAction("parts.audit.report.save", `Reporte final guardado en el histórico (${ag()})`, auth.currentUser()?.name || "—");
+      notify("Reporte final guardado en el histórico.", { type: "success" });
+      renderHistorialAuditorias();
+    });
+  });
   // Enganchar los botones de reasignación (solo en el archivo anterior).
   if (esArchivo) {
     cont.querySelectorAll(".ref-reasignar").forEach(btn => {
@@ -2630,6 +2669,21 @@ function renderClasificacion() {
 // Imprime la hoja de resultado final con el resumen, las partes con diferencia y
 // el área de firmas (una por cada participante capturado: nombre y cargo).
 function imprimirResultadoFinal() {
+  const html = htmlResultadoFinal();
+  if (!html) return;
+  const r = resumenFinal();
+  const by = auth.currentUser()?.name || "—";
+  const participantes = leerParticipantes();
+  const win = window.open("", "_blank", "width=1000,height=1100");
+  if (!win) { notify("El navegador bloqueó la ventana. Permite ventanas emergentes.", { type: "warn" }); return; }
+  win.document.write(html);
+  win.document.close();
+  logAction("parts.audit.result", `Resultado impreso · dif ${money(r.valorDiferencia)} · ${r.conDif.length} partes · ${participantes.length} firmantes`, by);
+}
+
+// HTML completo del resultado final (con firmas). Se usa para imprimir y para
+// guardarlo en el HISTÓRICO al cerrar la auditoría.
+function htmlResultadoFinal() {
   const r = resumenFinal();
   const by = auth.currentUser()?.name || "—";
   const fecha = new Date().toLocaleString();
@@ -2647,6 +2701,7 @@ function imprimirResultadoFinal() {
       <td>${esc(d.ubicacion || "")}</td>
       <td style="text-align:right">${d.existencia == null ? "—" : esc(String(d.existencia))}</td>
       <td style="text-align:right">${d.conteo == null ? "—" : esc(String(d.conteo))}</td>
+      <td style="text-align:right">${Number(d.exhibicion || 0) > 0 ? esc(String(d.exhibicion)) : "—"}</td>
       <td style="text-align:right">${d.dif == null ? "—" : (d.dif > 0 ? "+" : "") + d.dif}</td>
       <td style="text-align:right">${precio == null ? "—" : money(precio)}</td>
       <td style="text-align:right">${impacto == null ? "—" : money(impacto)}</td>
@@ -2660,7 +2715,7 @@ function imprimirResultadoFinal() {
   const otras = r.difs.filter(d => d.tipo === "sin-contar" || d.tipo === "sin-existencia");
 
   const cabTabla = `<thead><tr>
-      <th>No. parte</th><th>Descripción</th><th>Ubicación</th><th>Exist.</th><th>Conteo</th><th>Dif.</th>
+      <th>No. parte</th><th>Descripción</th><th>Ubicación</th><th>Exist.</th><th>Conteo</th><th title="Piezas en exhibición / puntos de venta (se suman al conteo)">En exhib.</th><th>Dif.</th>
       <th>Precio U.</th><th>Impacto $</th>
     </tr></thead>`;
   const seccion = (titulo, arr, color) => arr.length
@@ -2668,7 +2723,7 @@ function imprimirResultadoFinal() {
        <table>${cabTabla}<tbody>${filasDe(arr)}</tbody></table>`
     : "";
   const seccionCuadran = r.cuadran.length
-    ? `<h2 style="color:#065f46">Sin diferencia (contado = existencia) — ${r.cuadran.length} parte(s)</h2>
+    ? `<h2 style="color:#065f46">Sin diferencia (contado + exhibición = existencia) — ${r.cuadran.length} parte(s)</h2>
        <table>${cabTabla}<tbody>${filasDe(r.cuadran)}</tbody></table>`
     : "";
   const seccionOtras = otras.length
@@ -2705,10 +2760,8 @@ function imprimirResultadoFinal() {
         <div class="cargo">${esc(p.cargo || "Nombre y firma")}</div>
       </div>`).join("") + `</div>`;
 
-  const win = window.open("", "_blank", "width=1000,height=1100");
-  if (!win) { notify("El navegador bloqueó la ventana. Permite ventanas emergentes.", { type: "warn" }); return; }
-  win.document.write(`<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
-    <title>Resultado de auditoría — Refacciones</title>
+  return `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
+    <title>Resultado de auditoría — Refacciones — ${esc(ag())}</title>
     <style>
       *{box-sizing:border-box} body{font-family:system-ui,Arial,sans-serif;margin:24px;color:#111}
       h1{font-size:18px;margin:0 0 2px} h2{font-size:14px;margin:18px 0 6px}
@@ -2727,7 +2780,7 @@ function imprimirResultadoFinal() {
       @media print{.barra{display:none}}
     </style></head><body>
     <div class="barra"><button onclick="window.print()">🖨️ Imprimir / Guardar PDF</button></div>
-    <h1>Resultado de auditoría — Inventario de refacciones</h1>
+    <h1>Resultado de auditoría — Inventario de refacciones — ${esc(ag())}</h1>
     <div class="meta">Generado: ${esc(fecha)} · Responsable: ${esc(by)} · Conteos realizados: ${rondaActual} de ${rondas}</div>
     <div class="resumen">
       ${r.esRotativo
@@ -2750,9 +2803,7 @@ function imprimirResultadoFinal() {
     ${seccionCuadran}
     ${seccionExhib}
     ${firmasHtml}
-    </body></html>`);
-  win.document.close();
-  logAction("parts.audit.result", `Resultado impreso · dif ${money(r.valorDiferencia)} · ${r.conDif.length} partes · ${participantes.length} firmantes`, by);
+    </body></html>`;
 }
 
 // ======================= PARTICIPANTES / FIRMANTES =======================
@@ -2830,6 +2881,9 @@ function cerrarAuditoria() {
     participantes,
     partesAuditadas,
     porClasificacion: resumenPorClasificacion(),
+    pctAuditado: r.pctAuditado,
+    // Reporte final completo (con participantes y firmas) para consultarlo después.
+    reporteHtml: htmlResultadoFinal(),
   });
   logAction("parts.audit.close",
     `Auditoría cerrada (${ag()}, ${tipo}) · inventario ${money(r.valorInventario)} · diferencia ${money(r.valorDiferencia)} · ` +

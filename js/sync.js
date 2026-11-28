@@ -471,5 +471,18 @@ export function initSync(refreshCallback) {
   if (api.hasToken() && navigator.onLine) {
     pullAll();
   }
+
+  // SINCRONIZACIÓN PERIÓDICA: antes solo se bajaban los cambios al abrir la app o
+  // al recuperar internet, así que cada equipo mostraba lo suyo hasta reabrirla.
+  // Ahora se baja cada 30 s mientras la app está visible, y al volver a ella.
+  const tick = () => {
+    if (_syncing || !api.hasToken() || !navigator.onLine) return;
+    if (document.visibilityState && document.visibilityState !== "visible") return;
+    pullAll();
+  };
+  setInterval(tick, 30000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") tick();
+  });
   _onStatus(syncStatus());
 }

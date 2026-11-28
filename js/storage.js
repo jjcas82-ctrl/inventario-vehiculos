@@ -736,6 +736,13 @@ export const store = {
     write(db);
     return rec;
   },
+  // Completa una entrada del histórico (p. ej. agregarle el reporte final).
+  updatePartsAuditHistory(id, patch) {
+    const db = read();
+    const h = (db.partsAuditHistory || []).find(x => x.id === id);
+    if (h) { Object.assign(h, patch || {}); write(db); }
+    return h;
+  },
   // Reasigna una entrada del histórico a otra agencia (p. ej. mover algo del
   // "archivo anterior" a su agencia real una vez identificado).
   reassignPartsAuditHistory(id, newAgency) {
